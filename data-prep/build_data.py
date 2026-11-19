@@ -488,6 +488,12 @@ def write_author_files(out_dir, months, record_stream, counters, variants_by_aut
             made_dirs.add(shard)
         # `titles` is already a list of {title,total,fmt,series} dicts, sorted
         # total-DESC by stream_author_records(); write it straight through.
+        # "w": which book each catalog title belongs to (work_keys), numbered
+        # biggest first; the site groups the Books table by it.
+        wk = work_keys([t["title"] for t in titles], slug)
+        number = {}
+        for t in titles:
+            t["w"] = number.setdefault(wk[t["title"]], len(number))
         payload = {"name": name, "total": total, "series": series, "titles": titles}
         # Attach the raw catalog spellings merged into this author (only when 2+,
         # i.e. an actual cluster worth showing) for the UI "name variants" list.
@@ -1170,7 +1176,7 @@ def build_top_authors(con, out_dir, slug_by_author, months, lo, top_n=20):
     print(f"  wrote top-authors.json ({len(genres_out)} genres x {len(years)} years)", flush=True)
 
 
-# --- work clustering (Python port of StackedViewer.svelte normalizeWorkKey) ---
+# --- work clustering (Python port of src/utils/workTitle.js normalizeWorkKey) ---
 # Keep in sync with the frontend so a "work" here matches what the site groups.
 import unicodedata as _ud
 
@@ -1181,6 +1187,18 @@ _WORK_NOISE = re.compile(
     r"mystery|story|stories|tale|tales|romance|biography|autobiography|poems|"
     r"essays|playscript|litrpg|gamelit|\bscript\b|\bproduction|\bserie|\blivre|"
     r"\btome|\blibro|\btomo|\bedicion)",
+    re.I,
+)
+# Edition wording in the main title ("Freakonomics Revised and Expanded: ...",
+# "Freakonomics Twentieth Anniversary Edition", "SuperFreakonomics, Illustrated
+# edition: ...") is the same work as the plain title.
+_WORK_EDITION_WORDS = re.compile(
+    r"^([^:;]*?)[\s,]+(?:revised and (?:expanded|updated)|revised(?: and updated)? edition|"
+    r"expanded(?: and updated)? edition|updated edition|new edition|special edition|deluxe edition|"
+    r"collector'?s edition|illustrated edition|(?:\d+(?:st|nd|rd|th)|tenth|fifteenth|twentieth|"
+    r"twenty-fifth|thirtieth|fortieth|fiftieth|seventy-fifth|hundredth) anniversary edition|"
+    r"anniversary edition|movie tie-in(?: edition)?|tie-in edition|young readers'? edition)"
+    r"(?=\s*(?:[:;(]|$))",
     re.I,
 )
 _WORK_FMT = re.compile(
@@ -1194,6 +1212,7 @@ def normalize_work_key(title):
     t = _ud.normalize("NFD", t)
     t = "".join(c for c in t if not _ud.combining(c))
     t = t.split(" / ")[0]
+    t = _WORK_EDITION_WORDS.sub(r"\1", t, count=1)
     if re.search(r"\s=\s", t):
         t = re.split(r"\s=\s", t)[-1]
     t = re.sub(r",\s+or,\s+.*$", "", t, flags=re.I)
@@ -1221,6 +1240,48 @@ def normalize_work_key(title):
     t = re.sub(r"[^a-z0-9]+", "", t)
     return t
 
+
+
+_WORK_OVERRIDES = None
+
+
+def _work_overrides():
+    """Curated groupings (src/data/work-overrides.json, {slug: [[title, ...], ...]})
+    as {slug: {title: key}}. Loaded once."""
+    global _WORK_OVERRIDES
+    if _WORK_OVERRIDES is None:
+        try:
+            ov = json.load(open(PROJECT_DIR / "src" / "data" / "work-overrides.json"))
+        except Exception:  # noqa: BLE001
+            ov = {}
+        _WORK_OVERRIDES = {slug: {t: f"ovr:{i}" for i, cl in enumerate(clusters or []) for t in (cl or [])}
+                           for slug, clusters in ov.items()}
+    return _WORK_OVERRIDES
+
+
+def work_keys(titles, slug=""):
+    """Which book each of one author's catalog titles belongs to: {title: key}.
+
+    The ONE place editions are grouped into books. Author pages (the "w" number
+    in each author file), Most Borrowed and Backlist Boomerangs all use it, so
+    they always agree. In order: a curated grouping for this author, else the
+    title rules (normalize_work_key), with a bare title joining its ONE subtitled
+    version ("The New Jim Crow" == "The New Jim Crow: Mass Incarceration ...";
+    several subtitled versions mean a series, left apart)."""
+    titles = list(dict.fromkeys(titles))
+    ov = _work_overrides().get(slug, {})
+    keys = {t: normalize_work_key(t) for t in titles}
+    present = set(keys.values())
+    subs = {}
+    for t in titles:
+        main = (t or "").split(" / ")[0]
+        if ":" not in main:
+            continue
+        bare = normalize_work_key(main.split(":", 1)[0])
+        if bare and bare != keys[t]:
+            subs.setdefault(bare, set()).add(keys[t])
+    alias = {b: next(iter(v)) for b, v in subs.items() if b in present and len(v) == 1}
+    return {t: ov.get(t) or alias.get(keys[t], keys[t]) for t in titles}
 
 def clean_title_for_display(title):
     t = (title or "").split(" / ")[0]
@@ -1347,40 +1408,21 @@ def build_top_works(con, out_dir, slug_by_author, months, lo, top_n=20):
     con.execute("DROP TABLE IF EXISTS titlework")
     con.execute("CREATE TABLE titlework(author VARCHAR, title VARCHAR, wk VARCHAR)")
 
-    # Curated groupings (src/data/work-overrides.json) win over the automatic
-    # normalize_work_key, so Most Borrowed clusters the same way the site's
-    # curated author drilldowns do. Each override cluster gets an author-scoped
-    # key so two authors' clusters can't collide.
-    override_wk = {}
-    try:
-        import json as _json
-        ov = _json.load(open(PROJECT_DIR / "src" / "data" / "work-overrides.json"))
-        for slug, clusters in ov.items():
-            for i, cluster in enumerate(clusters or []):
-                key = f"ovr:{slug}:{i}"
-                for t in (cluster or []):
-                    # Keyed by (slug, title) so an override only applies to the
-                    # author it was curated for, not to any book sharing a title.
-                    override_wk[(slug, t)] = key
-        print(f"  applied {len(override_wk)} curated title overrides "
-              f"across {len(ov)} authors", flush=True)
-    except Exception as e:  # pragma: no cover - overrides are optional
-        print(f"  (no work overrides applied: {e})", flush=True)
+    # Grouped by work_keys, the same grouping the author pages use (curated
+    # fixes, title rules, bare-title aliases), one author at a time.
+    by_author = {}
+    for a, t in pairs:
+        by_author.setdefault(a, []).append(t)
 
     # Materialized as its own step (rather than inline in executemany's arg
     # list) so its cost is visible separately from the SQL insert below --
     # this is a pure-Python, single-threaded regex loop over every distinct
     # pair, not SQL, so it doesn't benefit from DuckDB's parallelism at all.
     t0 = perf_counter()
-    titlework_rows = [
-        (
-            a,
-            t,
-            override_wk.get((slug_by_author.get(a, ""), t))
-            or f"{a}|{normalize_work_key(t)}",
-        )
-        for a, t in pairs
-    ]
+    titlework_rows = []
+    for a, ts in by_author.items():
+        wk = work_keys(ts, slug_by_author.get(a, ""))
+        titlework_rows.extend((a, t, f"{a}|{wk[t]}") for t in ts)
     print(f"  {len(titlework_rows):,} work keys computed ({perf_counter() - t0:.2f}s)", flush=True)
 
     t0 = perf_counter()

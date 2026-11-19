@@ -617,13 +617,15 @@
 			byFiler.get(filerSlug).add(normalizeWorkKey(title));
 		}
 		const filers = await Promise.all([...byFiler.keys()].map((s) => getAuthor(s).catch(() => null)));
+		const filerSlugs = [...byFiler.keys()];
 		[...byFiler.values()].forEach((keys, k) => {
 			const filer = filers[k];
 			if (!filer) return;
 			for (const t of filer.titles) {
 				if (!keys.has(normalizeWorkKey(t.title)) || have.has(`${t.title}|${t.fmt}`)) continue;
 				const series = densify(t.series);
-				data.titles.push({ ...t, series, format: t.fmt, filedUnder: displayName(filer.name) });
+				// Its book number is the filing author's, so it can't clash with this author's.
+				data.titles.push({ ...t, series, format: t.fmt, filedUnder: displayName(filer.name), ...(t.w != null ? { w: `${filerSlugs[k]}:${t.w}` } : {}) });
 				series.forEach((c, m) => { data.series[m] = (data.series[m] || 0) + c; });
 				data.total += t.total;
 			}
@@ -1050,7 +1052,14 @@
 	// A bare title joins its one subtitled version ("Freakonomics" ->
 	// "Freakonomics: A Rogue Economist ..."); see bareTitleAliases.
 	const titleAliases = $derived(current?.titles ? bareTitleAliases(current.titles.map((t) => t.title)) : new Map());
+	// The build groups editions into books once (data-prep/build_data.py
+	// work_keys) and saves each title's book as "w", so these pages, Most
+	// Borrowed and Backlist Boomerangs agree. Older files without it are grouped
+	// here with the same rules.
+	const buildKeys = $derived(new Map((current?.titles || []).filter((t) => t.w != null).map((t) => [t.title, `w${t.w}`])));
 	function workKeyOf(title) {
+		const b = buildKeys.get(title);
+		if (b) return b;
 		const k = normalizeWorkKey(title);
 		return titleAliases.get(k) ?? k;
 	}

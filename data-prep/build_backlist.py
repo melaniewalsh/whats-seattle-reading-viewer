@@ -4,8 +4,8 @@
 later, suddenly took off -- an adaptation, a BookTok wave, an author's death, a
 news event.
 
-For every work (an author's editions clustered with the same normalize_work_key
-the site uses), look at each calendar year that is at least MIN_AGE_YEARS after
+For every work (an author's editions grouped as on the site: build_data.work_keys,
+saved as "w" in each author file), look at each calendar year that is at least MIN_AGE_YEARS after
 the work's first checkout and compare that year's mean monthly checkouts with
 the mean of the preceding BASELINE_MONTHS, skipping the months when checkouts
 were artificially low library-wide -- the 2020 COVID closures and the May-July
@@ -94,7 +94,9 @@ def analyze(path):
     works = defaultdict(lambda: [0] * N)
     best_title = {}
     for t in d.get("titles", []):
-        k = normalize_work_key(t["title"])
+        # The build's grouping (build_data.work_keys, saved as "w"), so a book
+        # here is the same book as on its author page.
+        k = f"w{t['w']}" if "w" in t else normalize_work_key(t["title"])
         if not k:
             continue
         s = works[k]
